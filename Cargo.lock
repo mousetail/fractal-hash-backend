@@ -548,6 +548,7 @@ name = "fractal-hash-scores"
 version = "0.1.0"
 dependencies = [
  "actix-cors",
+ "actix-http",
  "actix-web",
  "chrono",
  "csv",
