@@ -3,16 +3,36 @@ use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 pub(crate) const DEFAULT_SUGGESTIONS_FILE: &str = "fact-suggestions.jsonl";
+
+/// Env var holding the Discord webhook URL used to announce new suggestions.
+///
+/// The value is read once at startup (see `main`) and the server refuses to
+/// start without it.
+pub(crate) const DISCORD_WEBHOOK_ENV: &str = "FACT_SUGGESTIONS_DISCORD_WEBHOOK";
+
+/// Shared secret for the client-side anti-spam hash.
+///
+/// This is deliberately hard-coded: it is not a security boundary, only a cheap
+/// speed bump for naive form-spam bots. The family-tree client must send
+/// `sha256(FACT_HASH_SECRET + fact)` (lowercase hex) in the `fact_hash` field.
+pub(crate) const FACT_HASH_SECRET: &str = "ft-2026-9b1d7c4e5a6f8a2c";
+
+/// Discord rejects messages longer than this many characters.
+const DISCORD_CONTENT_LIMIT: usize = 2000;
+
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;
 
 pub(crate) struct State {
     pub(crate) file: String,
     pub(crate) token: String,
+    /// Discord webhook that receives a notification per new suggestion.
+    pub(crate) discord_webhook: Option<String>,
 }
 
 /// A fact suggestion submitted from the family-tree "suggest a fact" form.
@@ -34,6 +54,9 @@ pub(crate) struct FactSuggestionRequest {
     original_fact: String,
     #[serde(default)]
     submitter: String,
+    /// Anti-spam hash: `sha256(FACT_HASH_SECRET + fact)`, hex (any case).
+    #[serde(default)]
+    fact_hash: String,
 }
 
 /// A stored fact suggestion, one JSON object per line in the suggestions file.
@@ -88,7 +111,30 @@ fn validate_fact_suggestion(suggestion: &FactSuggestionRequest) -> Result<(), &'
     if suggestion.submitter.len() > 100 {
         return Err("Submitter must be 100 characters or less");
     }
+    // Accept any hex case and tolerate stray surrounding whitespace; the digest
+    // itself is compared exactly.
+    if suggestion.fact_hash.trim().to_ascii_lowercase() != fact_hash(&suggestion.fact) {
+        return Err("Invalid or missing fact hash");
+    }
     Ok(())
+}
+
+/// The anti-spam hash the client must send: `sha256(secret + fact)`, lowercase hex.
+pub(crate) fn fact_hash(fact: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(FACT_HASH_SECRET.as_bytes());
+    hasher.update(fact.as_bytes());
+    to_hex(&hasher.finalize())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{:02x}", byte);
+    }
+    out
 }
 
 /// Next monotonic id, derived from the highest id currently stored on disk.
@@ -165,6 +211,45 @@ fn read_suggestion_page(
     }
 }
 
+/// Build the Discord message body for a stored suggestion (Formspree-style).
+///
+/// Truncated to Discord's per-message character limit so a maximum-length fact
+/// cannot make the notification fail.
+pub(crate) fn format_discord_message(record: &FactSuggestionRecord) -> String {
+    let message = format!(
+        "**New fact for {name}**\n\
+         > kind: {kind}\n\
+         > person: {person}\n\
+         > person_name: {name}\n\
+         > fact: {fact}\n\
+         > original_fact: {original_fact}\n\
+         > submitter: {submitter}",
+        name = record.person_name,
+        kind = record.kind,
+        person = record.person,
+        fact = record.fact,
+        original_fact = record.original_fact,
+        submitter = record.submitter,
+    );
+
+    message.chars().take(DISCORD_CONTENT_LIMIT).collect()
+}
+
+/// POST a message to a Discord webhook.
+async fn notify_discord(webhook: &str, message: &str) -> Result<(), reqwest::Error> {
+    let body = serde_json::json!({ "content": message }).to_string();
+
+    reqwest::Client::new()
+        .post(webhook)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    Ok(())
+}
+
 /// Store a new fact suggestion (or an edit to an existing one).
 pub(crate) async fn submit_fact_suggestion(
     req: HttpRequest,
@@ -200,7 +285,18 @@ pub(crate) async fn submit_fact_suggestion(
     };
 
     match append_json_line(&state.file, &value) {
-        Ok(_) => HttpResponse::Ok().json(record),
+        Ok(_) => {
+            if let Some(webhook) = state.discord_webhook.clone() {
+                let message = format_discord_message(&record);
+                // Fire-and-forget: a Discord outage must not fail the submission.
+                actix_web::rt::spawn(async move {
+                    if let Err(e) = notify_discord(&webhook, &message).await {
+                        eprintln!("Failed to send Discord notification: {}", e);
+                    }
+                });
+            }
+            HttpResponse::Ok().json(record)
+        }
         Err(e) => HttpResponse::InternalServerError().body(format!("Failed to save: {}", e)),
     }
 }
@@ -243,13 +339,15 @@ mod tests {
     use actix_web::{App, test};
 
     fn sample_suggestion() -> Value {
+        let fact = "Oscar once climbed the north spire.";
         serde_json::json!({
             "kind": "new",
             "person": "oscar-solanor",
             "person_name": "Oscar Solanor",
-            "fact": "Oscar once climbed the north spire.",
+            "fact": fact,
             "original_fact": "",
-            "submitter": "A reader"
+            "submitter": "A reader",
+            "fact_hash": fact_hash(fact),
         })
     }
 
@@ -260,6 +358,7 @@ mod tests {
                     .app_data(web::Data::new(State {
                         file: $path.to_string(),
                         token: $token.to_string(),
+                        discord_webhook: None,
                     }))
                     .service(
                         web::resource("/fact-suggestions")
@@ -333,11 +432,13 @@ mod tests {
         let path = temp_path("suggestion-minimal");
         let app = test_app!(&path, "secret");
 
+        let fact = "Updated fact text.";
         let suggestion = serde_json::json!({
             "kind": "edit",
             "person": "oscar-solanor",
             "person_name": "Oscar Solanor",
-            "fact": "Updated fact text."
+            "fact": fact,
+            "fact_hash": fact_hash(fact),
         });
 
         let response = test::call_service(
@@ -454,8 +555,10 @@ mod tests {
         let app = test_app!(&path, "secret");
 
         for index in 0..3 {
+            let fact = format!("Fact number {}", index);
             let mut suggestion = sample_suggestion();
-            suggestion["fact"] = Value::String(format!("Fact number {}", index));
+            suggestion["fact"] = Value::String(fact.clone());
+            suggestion["fact_hash"] = Value::String(fact_hash(&fact));
             let response = test::call_service(
                 &app,
                 post_suggestion(Some("http://localhost:5173"), &suggestion),
@@ -495,5 +598,174 @@ mod tests {
         let response =
             test::call_service(&app, get_suggestions(Some("secret"), "cursor=not-a-number")).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn rejects_missing_fact_hash() {
+        let path = temp_path("suggestion-missing-hash");
+        let app = test_app!(&path, "secret");
+
+        let mut suggestion = sample_suggestion();
+        suggestion.as_object_mut().unwrap().remove("fact_hash");
+
+        let response = test::call_service(
+            &app,
+            post_suggestion(Some("http://localhost:5173"), &suggestion),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_wrong_fact_hash() {
+        let path = temp_path("suggestion-wrong-hash");
+        let app = test_app!(&path, "secret");
+
+        let mut suggestion = sample_suggestion();
+        suggestion["fact_hash"] = Value::String("deadbeef".to_string());
+
+        let response = test::call_service(
+            &app,
+            post_suggestion(Some("http://localhost:5173"), &suggestion),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn accepts_uppercase_fact_hash() {
+        let path = temp_path("suggestion-uppercase-hash");
+        let app = test_app!(&path, "secret");
+
+        let mut suggestion = sample_suggestion();
+        let hash = fact_hash("Oscar once climbed the north spire.").to_uppercase();
+        suggestion["fact_hash"] = Value::String(hash);
+
+        let response = test::call_service(
+            &app,
+            post_suggestion(Some("http://localhost:5173"), &suggestion),
+        )
+        .await;
+        assert!(response.status().is_success());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[actix_web::test]
+    async fn fact_hash_pins_sha256_of_secret_plus_fact() {
+        // Pins the exact algorithm so the family-tree client can be verified
+        // against this vector: sha256("ft-2026-9b1d7c4e5a6f8a2c" + "hello").
+        assert_eq!(
+            fact_hash("hello"),
+            "9bcc6a2244376ee9f3c6d80abe9038374f3679cce4ac798b678c3b008af72071"
+        );
+        assert_eq!(fact_hash("hello"), fact_hash("hello"));
+        assert_ne!(fact_hash("hello"), fact_hash("hello "));
+    }
+
+    #[actix_web::test]
+    async fn discord_message_matches_formspree_shape() {
+        let record = FactSuggestionRecord {
+            id: 1,
+            received_at: "2026-01-01T00:00:00+00:00".to_string(),
+            kind: "new".to_string(),
+            person: "isabel-zuniga".to_string(),
+            person_name: "Isabel Zúñiga".to_string(),
+            fact: "Hernando states Isabela snuck her way onto the ship.".to_string(),
+            original_fact: String::new(),
+            submitter: String::new(),
+            status: "pending".to_string(),
+        };
+
+        let expected = "**New fact for Isabel Zúñiga**\n\
+             > kind: new\n\
+             > person: isabel-zuniga\n\
+             > person_name: Isabel Zúñiga\n\
+             > fact: Hernando states Isabela snuck her way onto the ship.\n\
+             > original_fact: \n\
+             > submitter: ";
+
+        assert_eq!(format_discord_message(&record), expected);
+    }
+
+    #[actix_web::test]
+    async fn sends_discord_notification_on_success() {
+        use std::sync::{Arc, Mutex};
+
+        // Mock webhook receiver that records every body it receives.
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = received.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock webhook");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("mock webhook addr");
+
+        let mock_server = actix_web::HttpServer::new(move || {
+            let captured = captured.clone();
+            App::new().route(
+                "/hook",
+                web::post().to(move |body: web::Bytes| {
+                    let captured = captured.clone();
+                    async move {
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&body).into_owned());
+                        HttpResponse::Ok().finish()
+                    }
+                }),
+            )
+        })
+        .listen(listener)
+        .expect("listen")
+        .run();
+
+        actix_web::rt::spawn(mock_server);
+
+        let path = temp_path("suggestion-discord");
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(State {
+                    file: path.to_string(),
+                    token: "secret".to_string(),
+                    discord_webhook: Some(format!("http://{}/hook", addr)),
+                }))
+                .service(
+                    web::resource("/fact-suggestions")
+                        .route(web::post().to(submit_fact_suggestion))
+                        .route(web::get().to(list_fact_suggestions)),
+                ),
+        )
+        .await;
+
+        let response = test::call_service(
+            &app,
+            post_suggestion(Some("http://localhost:5173"), &sample_suggestion()),
+        )
+        .await;
+        assert!(response.status().is_success());
+
+        // The notification is fire-and-forget; wait for the spawned task to land.
+        let mut message = None;
+        for _ in 0..100 {
+            if let Some(value) = received.lock().unwrap().first().cloned() {
+                message = Some(value);
+                break;
+            }
+            actix_web::rt::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let message = message.expect("webhook should have been called");
+        let payload: Value = serde_json::from_str(&message).expect("webhook payload is json");
+        assert!(
+            payload["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("**New fact for Oscar Solanor**")
+        );
+
+        std::fs::remove_file(&path).ok();
     }
 }

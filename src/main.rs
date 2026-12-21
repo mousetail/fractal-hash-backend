@@ -11,9 +11,22 @@ use actix_web::{App, HttpServer, web};
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    // Required: the server refuses to start without a Discord webhook to notify.
+    // The value is expected in the environment (systemd provides it in
+    // production); we never parse a `.env` file ourselves.
+    let discord_webhook = std::env::var(family_tree::DISCORD_WEBHOOK_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "{} must be set to a Discord webhook URL",
+                family_tree::DISCORD_WEBHOOK_ENV
+            )
+        });
+
     println!("Starting server on http://localhost:8080");
 
-    HttpServer::new(|| {
+    HttpServer::new(move || {
         let mut cors = Cors::default()
             .allow_any_header()
             .allow_any_method()
@@ -31,6 +44,7 @@ async fn main() -> std::io::Result<()> {
                 file: std::env::var("FACT_SUGGESTIONS_FILE")
                     .unwrap_or_else(|_| family_tree::DEFAULT_SUGGESTIONS_FILE.to_string()),
                 token: std::env::var("FACT_SUGGESTIONS_TOKEN").unwrap_or_default(),
+                discord_webhook: Some(discord_webhook.clone()),
             }))
             .wrap(cors)
             .service(web::resource("/").route(web::get().to(home::home)))

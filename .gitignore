@@ -2,3 +2,4 @@
 scores.csv
 travel-card-game-stats.jsonl
 fact-suggestions.jsonl
+.env
