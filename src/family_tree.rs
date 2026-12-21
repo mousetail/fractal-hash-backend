@@ -85,7 +85,12 @@ pub(crate) struct ListFactSuggestionsQuery {
 #[derive(Debug, Serialize)]
 pub(crate) struct FactSuggestionsPage {
     submissions: Vec<Value>,
-    next_cursor: Option<String>,
+    /// Opaque resume position: pass it back as `cursor` to continue. Always
+    /// present (it is the byte offset after the last returned record), so a
+    /// polling client never loses its place.
+    next_cursor: String,
+    /// `true` iff calling again immediately with `next_cursor` would return at
+    /// least one more record. Loop on this, not on `next_cursor`.
     has_more: bool,
 }
 
@@ -165,16 +170,23 @@ fn next_suggestion_id(path: &str) -> u64 {
 
 /// Read up to `limit` records starting strictly after the byte `cursor`.
 ///
-/// Returns the parsed records and, when more data remains, the byte offset just
-/// after the last returned record (the cursor for the next page).
+/// Returns the parsed records, the byte offset to resume from next time (just
+/// after the last record read, which equals the file length once caught up),
+/// and whether more records are available *right now*.
+///
+/// The resume offset is always returned, even at end-of-file, so a caller that
+/// polls for new submissions can `seek` straight to where it left off instead of
+/// re-reading the whole file.
 fn read_suggestion_page(
     path: &str,
     cursor: u64,
     limit: usize,
-) -> std::io::Result<(Vec<Value>, Option<u64>)> {
+) -> std::io::Result<(Vec<Value>, u64, bool)> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), cursor, false));
+        }
         Err(e) => return Err(e),
     };
 
@@ -187,17 +199,14 @@ fn read_suggestion_page(
 
     loop {
         if submissions.len() >= limit {
-            return if reader.fill_buf()?.is_empty() {
-                Ok((submissions, None))
-            } else {
-                Ok((submissions, Some(offset)))
-            };
+            let has_more = !reader.fill_buf()?.is_empty();
+            return Ok((submissions, offset, has_more));
         }
 
         line.clear();
         let bytes_read = reader.read_line(&mut line)?;
         if bytes_read == 0 {
-            return Ok((submissions, None));
+            return Ok((submissions, offset, false));
         }
         offset += bytes_read as u64;
 
@@ -322,10 +331,10 @@ pub(crate) async fn list_fact_suggestions(
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
     match read_suggestion_page(&state.file, cursor, limit) {
-        Ok((submissions, next_offset)) => HttpResponse::Ok().json(FactSuggestionsPage {
+        Ok((submissions, next_offset, has_more)) => HttpResponse::Ok().json(FactSuggestionsPage {
             submissions,
-            next_cursor: next_offset.map(|offset| offset.to_string()),
-            has_more: next_offset.is_some(),
+            next_cursor: next_offset.to_string(),
+            has_more,
         }),
         Err(e) => HttpResponse::InternalServerError().body(format!("Failed to read: {}", e)),
     }
@@ -545,7 +554,7 @@ mod tests {
 
         let body = body_json(response).await;
         assert_eq!(body["submissions"], serde_json::json!([]));
-        assert!(body["next_cursor"].is_null());
+        assert_eq!(body["next_cursor"], "0");
         assert_eq!(body["has_more"], false);
     }
 
@@ -585,7 +594,66 @@ mod tests {
         assert_eq!(second_body["submissions"].as_array().unwrap().len(), 1);
         assert_eq!(second_body["submissions"][0]["id"], 3);
         assert_eq!(second_body["has_more"], false);
-        assert!(second_body["next_cursor"].is_null());
+        // The cursor is always present, even once caught up, so the caller can
+        // resume from here later.
+        assert!(second_body["next_cursor"].is_string());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[actix_web::test]
+    async fn cursor_resumes_after_catching_up() {
+        let path = temp_path("suggestion-tail");
+        let app = test_app!(&path, "secret");
+
+        let response = test::call_service(
+            &app,
+            post_suggestion(Some("http://localhost:5173"), &sample_suggestion()),
+        )
+        .await;
+        assert!(response.status().is_success());
+
+        // First read returns the one record and a cursor to resume from.
+        let first =
+            body_json(test::call_service(&app, get_suggestions(Some("secret"), "")).await).await;
+        assert_eq!(first["submissions"].as_array().unwrap().len(), 1);
+        assert_eq!(first["has_more"], false);
+        let cursor = first["next_cursor"].as_str().expect("cursor").to_string();
+        assert!(!cursor.is_empty());
+
+        // Polling again with the same cursor yields nothing new, and the cursor
+        // stays put so the caller does not lose its place.
+        let idle = body_json(
+            test::call_service(
+                &app,
+                get_suggestions(Some("secret"), &format!("cursor={}", cursor)),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(idle["submissions"].as_array().unwrap().len(), 0);
+        assert_eq!(idle["has_more"], false);
+        assert_eq!(idle["next_cursor"].as_str().unwrap(), cursor);
+
+        // A new submission appended after the cursor is picked up on the next poll.
+        let response = test::call_service(
+            &app,
+            post_suggestion(Some("http://localhost:5173"), &sample_suggestion()),
+        )
+        .await;
+        assert!(response.status().is_success());
+
+        let tail = body_json(
+            test::call_service(
+                &app,
+                get_suggestions(Some("secret"), &format!("cursor={}", cursor)),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(tail["submissions"].as_array().unwrap().len(), 1);
+        assert_eq!(tail["submissions"][0]["id"], 2);
+        assert_eq!(tail["has_more"], false);
 
         std::fs::remove_file(&path).ok();
     }
