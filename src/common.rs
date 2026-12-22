@@ -3,8 +3,11 @@ use serde_json::Value;
 use std::fs::OpenOptions;
 use std::io::Write;
 
-pub(crate) const VALID_ORIGINS: [&str; 2] =
-    ["https://mousetail.github.io", "http://localhost:5173"];
+pub(crate) const VALID_ORIGINS: [&str; 3] = [
+    "https://mousetail.github.io",
+    "http://localhost:5173",
+    "http://localhost:5174",
+];
 
 pub(crate) fn validate_origin(req: &HttpRequest) -> Result<(), HttpResponse> {
     match req.headers().get("origin").and_then(|h| h.to_str().ok()) {

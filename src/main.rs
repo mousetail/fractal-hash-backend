@@ -5,6 +5,7 @@ mod home;
 #[cfg(test)]
 mod test_support;
 mod travel_card;
+mod twenty_by_twenty;
 
 use actix_cors::Cors;
 use actix_web::{App, HttpServer, web};
@@ -46,6 +47,11 @@ async fn main() -> std::io::Result<()> {
                 token: std::env::var("FACT_SUGGESTIONS_TOKEN").unwrap_or_default(),
                 discord_webhook: Some(discord_webhook.clone()),
             }))
+            .app_data(web::Data::new(twenty_by_twenty::State {
+                file: std::env::var("TWENTY_BY_TWENTY_STATS_FILE")
+                    .unwrap_or_else(|_| twenty_by_twenty::DEFAULT_STATS_FILE.to_string()),
+                token: std::env::var("TWENTY_BY_TWENTY_TOKEN").unwrap_or_default(),
+            }))
             .wrap(cors)
             .service(web::resource("/").route(web::get().to(home::home)))
             .service(web::resource("/submit").route(web::post().to(fractal_hash::submit_score)))
@@ -57,6 +63,11 @@ async fn main() -> std::io::Result<()> {
                 web::resource("/fact-suggestions")
                     .route(web::post().to(family_tree::submit_fact_suggestion))
                     .route(web::get().to(family_tree::list_fact_suggestions)),
+            )
+            .service(
+                web::resource("/20x20-stats")
+                    .route(web::post().to(twenty_by_twenty::submit_stats))
+                    .route(web::get().to(twenty_by_twenty::list_stats)),
             )
             .service(web::resource("/ping").route(web::get().to(home::ping)))
     })
