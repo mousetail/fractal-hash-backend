@@ -15,6 +15,7 @@ const MAX_LIMIT: usize = 500;
 /// bug or an attempt to bloat the log.
 const MAX_COUNTER: u64 = 1_000_000;
 const MAX_PLAYER_ID_BYTES: usize = 64;
+const MAX_GIT_COMMIT_BYTES: usize = 100;
 const MAX_RECENT_SEARCHES: usize = 3;
 const MAX_RECENT_SEARCH_BYTES: usize = 200;
 const MAX_MERGE_DEPTH: usize = 20;
@@ -36,6 +37,10 @@ pub(crate) struct State {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TwentyByTwentyStats {
     player_id: String,
+    /// Git commit the client was built from, e.g. a full/short hash or
+    /// `<commit>-dirty` for an uncommitted build. Required so a ping can be
+    /// traced back to the exact category config.
+    git_commit: String,
     mistakes: u64,
     drags_without_merge: u64,
     searches: u64,
@@ -71,6 +76,12 @@ fn validate_stats(stats: &TwentyByTwentyStats) -> Result<(), String> {
     }
     if stats.player_id.len() > MAX_PLAYER_ID_BYTES {
         return Err("playerId must be 64 bytes or less".into());
+    }
+    if stats.git_commit.is_empty() {
+        return Err("gitCommit must not be empty".into());
+    }
+    if stats.git_commit.len() > MAX_GIT_COMMIT_BYTES {
+        return Err("gitCommit must be 100 bytes or less".into());
     }
     if stats.mistakes > MAX_COUNTER {
         return Err("mistakes must be 1000000 or less".into());
@@ -249,6 +260,7 @@ mod tests {
     fn sample_ping() -> Value {
         serde_json::json!({
             "playerId": "9f2c1a7b4d8e0f3a6b9c2d5e8f1a4b7c",
+            "gitCommit": "9edc2cbc94f5c3ff10f0cc8c8c1b6fd8197b33dd",
             "mistakes": 3,
             "dragsWithoutMerge": 12,
             "searches": 5,
@@ -320,6 +332,10 @@ mod tests {
 
         let body = body_json(response).await;
         assert_eq!(body["playerId"], "9f2c1a7b4d8e0f3a6b9c2d5e8f1a4b7c");
+        assert_eq!(
+            body["gitCommit"],
+            "9edc2cbc94f5c3ff10f0cc8c8c1b6fd8197b33dd"
+        );
         assert_eq!(body["mistakes"], 3);
         assert_eq!(body["dragsWithoutMerge"], 12);
         assert_eq!(body["searches"], 5);
@@ -330,6 +346,10 @@ mod tests {
         let contents = std::fs::read_to_string(&path).expect("stats file should exist");
         let stored: Value = serde_json::from_str(contents.trim()).expect("valid json line");
         assert_eq!(stored["playerId"], "9f2c1a7b4d8e0f3a6b9c2d5e8f1a4b7c");
+        assert_eq!(
+            stored["gitCommit"],
+            "9edc2cbc94f5c3ff10f0cc8c8c1b6fd8197b33dd"
+        );
         assert_eq!(stored["merges"][1][0], "Trees");
         assert!(stored["receivedAt"].is_string());
 
@@ -375,6 +395,48 @@ mod tests {
         let app = test_app!(&path, "secret");
 
         let response = test::call_service(&app, post_ping(None, &sample_ping())).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_missing_git_commit() {
+        let path = temp_path("20x20-missing-git-commit");
+        let app = test_app!(&path, "secret");
+
+        let mut ping = sample_ping();
+        ping.as_object_mut().unwrap().remove("gitCommit");
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_empty_git_commit() {
+        let path = temp_path("20x20-empty-git-commit");
+        let app = test_app!(&path, "secret");
+
+        let mut ping = sample_ping();
+        ping["gitCommit"] = Value::String(String::new());
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_oversized_git_commit() {
+        let path = temp_path("20x20-oversized-git-commit");
+        let app = test_app!(&path, "secret");
+
+        let mut ping = sample_ping();
+        ping["gitCommit"] = Value::String("x".repeat(101));
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(!std::path::Path::new(&path).exists());
     }
