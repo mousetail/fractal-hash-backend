@@ -1,3 +1,4 @@
+mod category_medians;
 mod common;
 mod family_tree;
 mod fractal_hash;
@@ -27,6 +28,13 @@ async fn main() -> std::io::Result<()> {
 
     println!("Starting server on http://localhost:8080");
 
+    // Share one analysis cache across workers so the JSONL file is scanned
+    // incrementally rather than once per worker.
+    let medians_state = web::Data::new(category_medians::MediansState::new(
+        std::env::var("TWENTY_BY_TWENTY_STATS_FILE")
+            .unwrap_or_else(|_| twenty_by_twenty::DEFAULT_STATS_FILE.to_string()),
+    ));
+
     HttpServer::new(move || {
         let mut cors = Cors::default()
             .allow_any_header()
@@ -52,6 +60,7 @@ async fn main() -> std::io::Result<()> {
                     .unwrap_or_else(|_| twenty_by_twenty::DEFAULT_STATS_FILE.to_string()),
                 token: std::env::var("TWENTY_BY_TWENTY_TOKEN").unwrap_or_default(),
             }))
+            .app_data(medians_state.clone())
             .wrap(cors)
             .service(web::resource("/").route(web::get().to(home::home)))
             .service(web::resource("/submit").route(web::post().to(fractal_hash::submit_score)))
@@ -63,6 +72,10 @@ async fn main() -> std::io::Result<()> {
                 web::resource("/fact-suggestions")
                     .route(web::post().to(family_tree::submit_fact_suggestion))
                     .route(web::get().to(family_tree::list_fact_suggestions)),
+            )
+            .service(
+                web::resource("/20x20-stats/category-medians")
+                    .route(web::get().to(category_medians::category_medians)),
             )
             .service(
                 web::resource("/20x20-stats")
