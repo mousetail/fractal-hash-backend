@@ -2,6 +2,7 @@ use actix_web::{HttpRequest, HttpResponse};
 use serde_json::Value;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::sync::Mutex;
 
 pub(crate) const VALID_ORIGINS: [&str; 3] = [
     "https://mousetail.github.io",
@@ -39,14 +40,31 @@ pub(crate) fn validate_token(req: &HttpRequest, expected: &str) -> Result<(), Ht
     }
 }
 
+/// Serializes appends so two concurrent requests cannot interleave their writes
+/// or compute the same start offset.
+static APPEND_LOCK: Mutex<()> = Mutex::new(());
+
 /// Append a single value as one JSON object per line (JSON Lines).
+///
+/// Stamps the value with its own start byte offset under `cursor` (a string) and
+/// returns that offset. Because the offset is where the line *begins*, a reader
+/// can `seek(cursor)` straight to the record, or match records by `cursor`,
+/// without tracking offsets itself.
 pub(crate) fn append_json_line(
     path: &str,
-    value: &Value,
-) -> Result<(), Box<dyn std::error::Error>> {
+    value: &mut Value,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let _guard = APPEND_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let start = file.metadata()?.len();
+    if let Value::Object(map) = value {
+        map.insert("cursor".to_string(), Value::String(start.to_string()));
+    }
     serde_json::to_writer(&mut file, value)?;
     file.write_all(b"\n")?;
     file.flush()?;
-    Ok(())
+    Ok(start)
 }

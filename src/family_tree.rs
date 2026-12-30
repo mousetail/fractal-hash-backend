@@ -285,7 +285,7 @@ pub(crate) async fn submit_fact_suggestion(
         status: "pending".to_string(),
     };
 
-    let value = match serde_json::to_value(&record) {
+    let mut value = match serde_json::to_value(&record) {
         Ok(value) => value,
         Err(e) => {
             return HttpResponse::InternalServerError()
@@ -293,7 +293,7 @@ pub(crate) async fn submit_fact_suggestion(
         }
     };
 
-    match append_json_line(&state.file, &value) {
+    match append_json_line(&state.file, &mut value) {
         Ok(_) => {
             if let Some(webhook) = state.discord_webhook.clone() {
                 let message = format_discord_message(&record);

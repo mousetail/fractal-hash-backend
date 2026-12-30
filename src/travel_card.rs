@@ -66,7 +66,7 @@ pub(crate) async fn submit_travel_card_game_stats(
         );
     }
 
-    match append_json_line(&state.file, &report) {
+    match append_json_line(&state.file, &mut report) {
         Ok(_) => HttpResponse::Ok().json(report),
         Err(e) => HttpResponse::InternalServerError().body(format!("Failed to save: {}", e)),
     }

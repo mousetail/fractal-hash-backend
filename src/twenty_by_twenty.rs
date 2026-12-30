@@ -18,9 +18,17 @@ const MAX_PLAYER_ID_BYTES: usize = 64;
 const MAX_GIT_COMMIT_BYTES: usize = 100;
 const MAX_RECENT_SEARCHES: usize = 3;
 const MAX_RECENT_SEARCH_BYTES: usize = 200;
+const MAX_RECENT_MISTAKES: usize = 10;
+const MAX_CATEGORY_NAMES: usize = 400;
+const MAX_CATEGORY_NAME_BYTES: usize = 200;
 const MAX_MERGE_DEPTH: usize = 20;
 const MAX_MERGE_LEAVES: usize = 400;
 const MAX_MERGE_WORD_BYTES: usize = 200;
+/// Upper bound for a merge reference. A base ping with at most
+/// `MAX_MERGE_LEAVES` leaves has at most that many top-level groups in practice.
+const MAX_MERGE_REFERENCE: u64 = 400;
+/// A `u64` byte offset is at most 20 digits, so 32 bytes is generous.
+const MAX_MERGE_BASE_CURSOR_BYTES: usize = 32;
 
 pub(crate) struct State {
     pub(crate) file: String,
@@ -44,10 +52,34 @@ pub(crate) struct TwentyByTwentyStats {
     mistakes: u64,
     drags_without_merge: u64,
     searches: u64,
+    partial_searches: u64,
+    custom_category_names: u64,
+    center_uses: u64,
+    shuffle_uses: u64,
+    duckduckgo_lookups: u64,
+    wikipedia_lookups: u64,
+    color_changes: u64,
+    /// Only categories whose custom names changed since the last ping, mapping
+    /// `categoryId` to a string, an array of strings, or an empty array.
+    category_names: Map<String, Value>,
     recent_searches: Vec<String>,
+    recent_mistakes: Vec<MistakePair>,
     merges: Value,
+    /// Present only when `merges` is compressed against a previous ping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_base_cursor: Option<String>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+/// A rejected merge since the last ping, newest first.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MistakePair {
+    dragged_category: String,
+    target_category: String,
+    dragged_words: Vec<String>,
+    target_words: Vec<String>,
 }
 
 /// Query parameters for the list endpoint. `cursor` is opaque to the client.
@@ -60,6 +92,9 @@ pub(crate) struct ListStatsQuery {
 /// Paginated response for the list endpoint.
 #[derive(Debug, Serialize)]
 pub(crate) struct StatsPage {
+    /// Stored pings, oldest first. Each carries its own `cursor` (the start byte
+    /// offset of its line), so the dashboard can resolve a `mergeBaseCursor` to
+    /// the exact base ping rather than guessing "the latest ping by player id".
     pings: Vec<Value>,
     /// Opaque resume position: pass it back as `cursor` to continue. Always
     /// present (it is the byte offset after the last returned record), so a
@@ -70,7 +105,7 @@ pub(crate) struct StatsPage {
     has_more: bool,
 }
 
-fn validate_stats(stats: &TwentyByTwentyStats) -> Result<(), String> {
+fn validate_stats(stats: &TwentyByTwentyStats, path: &str) -> Result<(), String> {
     if stats.player_id.is_empty() {
         return Err("playerId must not be empty".into());
     }
@@ -83,15 +118,25 @@ fn validate_stats(stats: &TwentyByTwentyStats) -> Result<(), String> {
     if stats.git_commit.len() > MAX_GIT_COMMIT_BYTES {
         return Err("gitCommit must be 100 bytes or less".into());
     }
-    if stats.mistakes > MAX_COUNTER {
-        return Err("mistakes must be 1000000 or less".into());
+
+    let counters = [
+        ("mistakes", stats.mistakes),
+        ("dragsWithoutMerge", stats.drags_without_merge),
+        ("searches", stats.searches),
+        ("partialSearches", stats.partial_searches),
+        ("customCategoryNames", stats.custom_category_names),
+        ("centerUses", stats.center_uses),
+        ("shuffleUses", stats.shuffle_uses),
+        ("duckduckgoLookups", stats.duckduckgo_lookups),
+        ("wikipediaLookups", stats.wikipedia_lookups),
+        ("colorChanges", stats.color_changes),
+    ];
+    for (name, value) in counters {
+        if value > MAX_COUNTER {
+            return Err(format!("{} must be 1000000 or less", name));
+        }
     }
-    if stats.drags_without_merge > MAX_COUNTER {
-        return Err("dragsWithoutMerge must be 1000000 or less".into());
-    }
-    if stats.searches > MAX_COUNTER {
-        return Err("searches must be 1000000 or less".into());
-    }
+
     if stats.recent_searches.len() > MAX_RECENT_SEARCHES {
         return Err("recentSearches must have at most 3 entries".into());
     }
@@ -101,17 +146,114 @@ fn validate_stats(stats: &TwentyByTwentyStats) -> Result<(), String> {
         }
     }
 
+    validate_category_names(&stats.category_names)?;
+    validate_recent_mistakes(&stats.recent_mistakes)?;
+
+    if let Some(cursor) = &stats.merge_base_cursor {
+        if cursor.is_empty() {
+            return Err("mergeBaseCursor must not be empty".into());
+        }
+        if cursor.len() > MAX_MERGE_BASE_CURSOR_BYTES {
+            return Err("mergeBaseCursor must be 32 bytes or less".into());
+        }
+    }
+
     let merges = stats.merges.as_array().ok_or("merges must be an array")?;
     let mut leaves = 0usize;
+    let mut references = Vec::new();
     for group in merges {
-        validate_merges(group, 1, &mut leaves)?;
+        validate_merges(group, 1, &mut leaves, &mut references)?;
+    }
+
+    // A compressed ping names the exact base ping it was built against. Resolve
+    // the references against that ping's top-level groups, not the latest ping.
+    if !references.is_empty() {
+        let cursor = stats
+            .merge_base_cursor
+            .as_deref()
+            .ok_or("mergeBaseCursor is required when merges contain references")?;
+        let base = load_merge_base(path, cursor)?;
+        for reference in references {
+            if reference as usize >= base.len() {
+                return Err("Merge reference is out of range for the base ping".into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate the `categoryNames` map: each value is a string or an array of
+/// strings, and keys/names are bounded.
+fn validate_category_names(names: &Map<String, Value>) -> Result<(), String> {
+    if names.len() > MAX_CATEGORY_NAMES {
+        return Err("categoryNames must have at most 400 entries".into());
+    }
+    for (key, value) in names {
+        if key.len() > MAX_CATEGORY_NAME_BYTES {
+            return Err("categoryNames keys must be 200 bytes or less".into());
+        }
+        match value {
+            Value::String(name) => {
+                if name.len() > MAX_CATEGORY_NAME_BYTES {
+                    return Err("categoryNames values must be 200 bytes or less".into());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::String(name) if name.len() <= MAX_CATEGORY_NAME_BYTES => {}
+                        _ => {
+                            return Err(
+                                "categoryNames values must be strings or arrays of strings".into(),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => return Err("categoryNames values must be strings or arrays of strings".into()),
+        }
     }
     Ok(())
 }
 
-/// Recursively validate a merge group: only strings and arrays, bounded depth,
-/// bounded total word count, bounded word length.
-fn validate_merges(value: &Value, depth: usize, leaves: &mut usize) -> Result<(), String> {
+/// Validate the `recentMistakes` list: bounded count, bounded strings, bounded
+/// word lists.
+fn validate_recent_mistakes(mistakes: &[MistakePair]) -> Result<(), String> {
+    if mistakes.len() > MAX_RECENT_MISTAKES {
+        return Err("recentMistakes must have at most 10 entries".into());
+    }
+    for mistake in mistakes {
+        for category in [&mistake.dragged_category, &mistake.target_category] {
+            if category.len() > MAX_CATEGORY_NAME_BYTES {
+                return Err("recentMistakes category names must be 200 bytes or less".into());
+            }
+        }
+        for words in [&mistake.dragged_words, &mistake.target_words] {
+            if words.len() > MAX_MERGE_LEAVES {
+                return Err("recentMistakes word lists must have at most 400 entries".into());
+            }
+            for word in words {
+                if word.len() > MAX_MERGE_WORD_BYTES {
+                    return Err("recentMistakes words must be 200 bytes or less".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursively validate a merge group: strings, numbers (references), and
+/// arrays, with bounded depth, bounded total word count, and bounded word
+/// length. A reference does not count as a leaf; it stands for a whole group of
+/// the base ping, whose leaves were validated when that ping was stored.
+/// References are collected so they can be range-checked against the base ping.
+fn validate_merges(
+    value: &Value,
+    depth: usize,
+    leaves: &mut usize,
+    references: &mut Vec<u64>,
+) -> Result<(), String> {
     if depth > MAX_MERGE_DEPTH {
         return Err("Merge nesting is too deep".into());
     }
@@ -126,14 +268,53 @@ fn validate_merges(value: &Value, depth: usize, leaves: &mut usize) -> Result<()
             }
             Ok(())
         }
+        Value::Number(number) => match number.as_u64() {
+            Some(reference) if reference < MAX_MERGE_REFERENCE => {
+                references.push(reference);
+                Ok(())
+            }
+            _ => Err("Merge references must be small non-negative integers".into()),
+        },
         Value::Array(items) => {
             for item in items {
-                validate_merges(item, depth + 1, leaves)?;
+                validate_merges(item, depth + 1, leaves, references)?;
             }
             Ok(())
         }
-        _ => Err("Merges must be strings or nested arrays".into()),
+        _ => Err("Merges must be strings, numbers, or nested arrays".into()),
     }
+}
+
+/// Load the `merges` array of the ping that starts at byte `cursor`.
+///
+/// The cursor is the start byte offset of the stored line, so we can seek
+/// straight to it and read one line.
+fn load_merge_base(path: &str, cursor: &str) -> Result<Vec<Value>, String> {
+    let cursor: u64 = cursor
+        .parse()
+        .map_err(|_| "mergeBaseCursor must be a byte offset".to_string())?;
+
+    let file = File::open(path).map_err(|e| format!("Cannot read merge base: {}", e))?;
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(cursor))
+        .map_err(|e| format!("Cannot read merge base: {}", e))?;
+
+    let mut line = String::new();
+    let bytes_read = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("Cannot read merge base: {}", e))?;
+    if bytes_read == 0 {
+        return Err("mergeBaseCursor does not point at a stored ping".into());
+    }
+
+    let value: Value = serde_json::from_str(line.trim())
+        .map_err(|_| "mergeBaseCursor does not point at a stored ping".to_string())?;
+    let merges = value
+        .get("merges")
+        .and_then(Value::as_array)
+        .ok_or("The base ping has no merges")?;
+    Ok(merges.clone())
 }
 
 /// Store a new anonymous gameplay ping.
@@ -146,7 +327,7 @@ pub(crate) async fn submit_stats(
         return response;
     }
 
-    if let Err(message) = validate_stats(&stats) {
+    if let Err(message) = validate_stats(&stats, &state.file) {
         return HttpResponse::BadRequest().body(message);
     }
 
@@ -166,7 +347,10 @@ pub(crate) async fn submit_stats(
         );
     }
 
-    match append_json_line(&state.file, &record) {
+    // `append_json_line` stamps the record with its own start byte offset under
+    // `cursor`, so the stored line and this response both carry it. The client
+    // sends it back as `mergeBaseCursor` on its next, compressed ping.
+    match append_json_line(&state.file, &mut record) {
         Ok(_) => HttpResponse::Ok().json(record),
         Err(e) => HttpResponse::InternalServerError().body(format!("Failed to save: {}", e)),
     }
@@ -264,7 +448,23 @@ mod tests {
             "mistakes": 3,
             "dragsWithoutMerge": 12,
             "searches": 5,
+            "partialSearches": 2,
+            "customCategoryNames": 1,
+            "centerUses": 0,
+            "shuffleUses": 4,
+            "duckduckgoLookups": 1,
+            "wikipediaLookups": 0,
+            "colorChanges": 2,
+            "categoryNames": { "animals": "Pets", "food": ["Fruit", "Veg"] },
             "recentSearches": ["savant", "permit", "visa"],
+            "recentMistakes": [
+                {
+                    "draggedCategory": "Animals",
+                    "targetCategory": "Food",
+                    "draggedWords": ["Cat", "Dog"],
+                    "targetWords": ["Apple"]
+                }
+            ],
             "merges": [
                 ["Permit", "Visa", ["Passport", "Diploma"]],
                 ["Trees", "Bushes"]
@@ -489,7 +689,7 @@ mod tests {
         let app = test_app!(&path, "secret");
 
         let mut ping = sample_ping();
-        ping["merges"] = serde_json::json!([["Permit", 7]]);
+        ping["merges"] = serde_json::json!([["Permit", true]]);
 
         let response =
             test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
@@ -608,6 +808,262 @@ mod tests {
         assert_eq!(second_body["pings"].as_array().unwrap().len(), 1);
         assert_eq!(second_body["pings"][0]["playerId"], "player2");
         assert_eq!(second_body["has_more"], false);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[actix_web::test]
+    async fn submit_returns_cursor_at_line_start() {
+        let path = temp_path("20x20-cursor");
+        std::fs::remove_file(&path).ok();
+        let app = test_app!(&path, "secret");
+
+        let first = body_json(
+            test::call_service(
+                &app,
+                post_ping(Some("http://localhost:5173"), &sample_ping()),
+            )
+            .await,
+        )
+        .await;
+        // The first line starts at byte 0.
+        assert_eq!(first["cursor"], "0");
+
+        // The stored line carries the same cursor.
+        let contents = std::fs::read_to_string(&path).expect("stats file");
+        let stored: Value = serde_json::from_str(contents.trim()).expect("valid json line");
+        assert_eq!(stored["cursor"], "0");
+
+        let first_len = std::fs::metadata(&path).expect("stats file").len();
+        let second = body_json(
+            test::call_service(
+                &app,
+                post_ping(Some("http://localhost:5173"), &sample_ping()),
+            )
+            .await,
+        )
+        .await;
+        // The second line starts right after the first.
+        assert_eq!(
+            second["cursor"].as_str().unwrap().parse::<u64>().unwrap(),
+            first_len
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[actix_web::test]
+    async fn second_submit_returns_larger_cursor() {
+        let path = temp_path("20x20-cursor-grows");
+        let app = test_app!(&path, "secret");
+
+        let first = body_json(
+            test::call_service(
+                &app,
+                post_ping(Some("http://localhost:5173"), &sample_ping()),
+            )
+            .await,
+        )
+        .await;
+        let second = body_json(
+            test::call_service(
+                &app,
+                post_ping(Some("http://localhost:5173"), &sample_ping()),
+            )
+            .await,
+        )
+        .await;
+
+        let first_cursor: u64 = first["cursor"].as_str().unwrap().parse().unwrap();
+        let second_cursor: u64 = second["cursor"].as_str().unwrap().parse().unwrap();
+        assert!(second_cursor > first_cursor);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[actix_web::test]
+    async fn accepts_compressed_merges_with_references() {
+        let path = temp_path("20x20-compressed");
+        let app = test_app!(&path, "secret");
+
+        let base = body_json(
+            test::call_service(
+                &app,
+                post_ping(Some("http://localhost:5173"), &sample_ping()),
+            )
+            .await,
+        )
+        .await;
+        let cursor = base["cursor"].as_str().expect("cursor string").to_string();
+
+        let mut ping = sample_ping();
+        ping["merges"] = serde_json::json!([[0, "Beta"], ["Beta", [0]]]);
+        ping["mergeBaseCursor"] = Value::String(cursor);
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert!(response.status().is_success());
+
+        let contents = std::fs::read_to_string(&path).expect("stats file");
+        let stored: Value = serde_json::from_str(contents.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(stored["merges"][0][0], 0);
+        assert!(stored["mergeBaseCursor"].is_string());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[actix_web::test]
+    async fn rejects_reference_without_base_cursor() {
+        let path = temp_path("20x20-reference-no-base");
+        let app = test_app!(&path, "secret");
+
+        let mut ping = sample_ping();
+        ping["merges"] = serde_json::json!([[0, "Beta"]]);
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_negative_reference() {
+        let path = temp_path("20x20-negative-reference");
+        let app = test_app!(&path, "secret");
+
+        let mut ping = sample_ping();
+        ping["merges"] = serde_json::json!([[-1]]);
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_float_reference() {
+        let path = temp_path("20x20-float-reference");
+        let app = test_app!(&path, "secret");
+
+        let mut ping = sample_ping();
+        ping["merges"] = serde_json::json!([[1.5]]);
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_out_of_range_reference() {
+        let path = temp_path("20x20-out-of-range-reference");
+        let app = test_app!(&path, "secret");
+
+        let base = body_json(
+            test::call_service(
+                &app,
+                post_ping(Some("http://localhost:5173"), &sample_ping()),
+            )
+            .await,
+        )
+        .await;
+        let cursor = base["cursor"].as_str().expect("cursor string").to_string();
+
+        // The base ping has two top-level groups, so reference 2 is out of range.
+        let mut ping = sample_ping();
+        ping["merges"] = serde_json::json!([[2]]);
+        ping["mergeBaseCursor"] = Value::String(cursor);
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[actix_web::test]
+    async fn rejects_missing_required_fields() {
+        let path = temp_path("20x20-missing-fields");
+        let app = test_app!(&path, "secret");
+
+        for field in ["partialSearches", "categoryNames", "recentMistakes"] {
+            let mut ping = sample_ping();
+            ping.as_object_mut().unwrap().remove(field);
+
+            let response =
+                test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "missing {} should be rejected",
+                field
+            );
+        }
+
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_bad_category_names_value() {
+        let path = temp_path("20x20-bad-category-names");
+        let app = test_app!(&path, "secret");
+
+        let mut ping = sample_ping();
+        ping["categoryNames"] = serde_json::json!({ "animals": 7 });
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_too_many_recent_mistakes() {
+        let path = temp_path("20x20-too-many-mistakes");
+        let app = test_app!(&path, "secret");
+
+        let mistakes: Vec<Value> = (0..11)
+            .map(|_| {
+                serde_json::json!({
+                    "draggedCategory": "Animals",
+                    "targetCategory": "Food",
+                    "draggedWords": ["Cat"],
+                    "targetWords": ["Apple"]
+                })
+            })
+            .collect();
+
+        let mut ping = sample_ping();
+        ping["recentMistakes"] = Value::Array(mistakes);
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn list_returns_cursor_inside_pings() {
+        let path = temp_path("20x20-list-cursors");
+        let app = test_app!(&path, "secret");
+
+        let mut expected = Vec::new();
+        for index in 0..3 {
+            let mut ping = sample_ping();
+            ping["playerId"] = Value::String(format!("player{}", index));
+            let response =
+                test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+            let body = body_json(response).await;
+            expected.push(body["cursor"].as_str().unwrap().to_string());
+        }
+
+        let response = test::call_service(&app, get_stats(Some("secret"), "")).await;
+        let body = body_json(response).await;
+        let pings = body["pings"].as_array().expect("pings array");
+        assert_eq!(pings.len(), 3);
+        for (index, ping) in pings.iter().enumerate() {
+            assert_eq!(ping["cursor"].as_str().unwrap(), expected[index]);
+        }
 
         std::fs::remove_file(&path).ok();
     }
