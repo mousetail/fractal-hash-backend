@@ -4,3 +4,5 @@ travel-card-game-stats.jsonl
 fact-suggestions.jsonl
 20x20-stats.jsonl
 .env
+__pycache__/
+*.pyc
