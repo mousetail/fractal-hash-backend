@@ -599,6 +599,7 @@ async fn update_cache(
     Ok(())
 }
 
+// Ficticious players who have not completed the category count 1/2 for sample size
 fn compute_response(cache: &MediansCache) -> MediansResponse {
     let sample_size = cache.eligible.len();
     let mut categories = BTreeMap::new();
@@ -609,17 +610,20 @@ fn compute_response(cache: &MediansCache) -> MediansResponse {
             if completed_players == 0 {
                 continue;
             }
+
+            let effective_sample_size =
+                completed_players + (sample_size - completed_players + 1) / 2;
             let mut values: Vec<u64> = completions.values().copied().collect();
             values.sort_unstable();
-            // Selection-bias compensation: non-completers rank above every
+            // Selection-bias compensation: half of non-completers rank above every
             // completer, but the median is always an actual completer's value.
-            let index = std::cmp::min(sample_size / 2, completed_players - 1);
+            let index = std::cmp::min(effective_sample_size / 2, completed_players - 1);
             categories.insert(
                 category.clone(),
                 CategoryMedian {
                     median_merges: values[index],
                     completed_players,
-                    sample_size,
+                    sample_size: effective_sample_size,
                 },
             );
         }
