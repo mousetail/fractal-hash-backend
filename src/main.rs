@@ -1,3 +1,4 @@
+mod category_config;
 mod category_medians;
 mod common;
 mod family_tree;
@@ -35,6 +36,11 @@ async fn main() -> std::io::Result<()> {
             .unwrap_or_else(|_| twenty_by_twenty::DEFAULT_STATS_FILE.to_string()),
     ));
 
+    // Category configs are fetched from the client repository and cached per
+    // commit; share one cache across workers so each commit is fetched once.
+    let stats_configs =
+        std::sync::Arc::new(tokio::sync::Mutex::new(category_config::ConfigCache::new()));
+
     HttpServer::new(move || {
         let mut cors = Cors::default()
             .allow_any_header()
@@ -59,6 +65,7 @@ async fn main() -> std::io::Result<()> {
                 file: std::env::var("TWENTY_BY_TWENTY_STATS_FILE")
                     .unwrap_or_else(|_| twenty_by_twenty::DEFAULT_STATS_FILE.to_string()),
                 token: std::env::var("TWENTY_BY_TWENTY_TOKEN").unwrap_or_default(),
+                configs: stats_configs.clone(),
             }))
             .app_data(medians_state.clone())
             .wrap(cors)

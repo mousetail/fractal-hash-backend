@@ -14,22 +14,15 @@
 //! some category but not the one being measured counts as half a sample, and
 //! only when they actually tried it (merged at least two of its words).
 
+use crate::category_config::{CategoryConfig, ConfigCache, normalize_word};
 use actix_web::{HttpResponse, Responder, web};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use unicode_normalization::UnicodeNormalization;
 
-const CONFIG_REPO: &str = "mousetail/connections-extreme";
-const CONFIG_PATH: &str = "src/data/categories.yaml";
-const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a failed config fetch is remembered before it may be retried.
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Bound on the cursor → decompressed-merges cache. A miss falls back to
 /// seeking to the cursor and reading that one line.
 const MAX_DECOMPRESSED_CACHE: usize = 512;
@@ -52,7 +45,6 @@ const COUNTER_KEYS: [&str; 10] = [
 /// Shared state for the category-medians endpoint.
 pub(crate) struct MediansState {
     pub(crate) file: String,
-    client: reqwest::Client,
     cache: Mutex<MediansCache>,
 }
 
@@ -60,7 +52,6 @@ impl MediansState {
     pub(crate) fn new(file: String) -> Self {
         Self {
             file,
-            client: reqwest::Client::new(),
             cache: Mutex::new(MediansCache::default()),
         }
     }
@@ -86,11 +77,7 @@ struct MediansCache {
     decompressed: HashMap<u64, Vec<Value>>,
     decompressed_order: VecDeque<u64>,
     /// Parsed category configs, keyed by commit (immutable, cached forever).
-    configs: HashMap<String, Arc<CategoryConfig>>,
-    /// Failed config fetches, keyed by commit, with the time of the failure.
-    failed_configs: HashMap<String, Instant>,
-    /// Category ids seen in any fetched config.
-    known_categories: HashSet<String>,
+    configs: ConfigCache,
     cached_response: Option<MediansResponse>,
     dirty: bool,
 }
@@ -130,31 +117,6 @@ struct PlayerState {
     counters: [Option<u64>; 10],
 }
 
-struct CategoryConfig {
-    categories: Vec<CategoryDef>,
-    /// Normalized word → index into `categories`.
-    word_to_category: HashMap<String, usize>,
-}
-
-struct CategoryDef {
-    id: String,
-    items: HashSet<String>,
-}
-
-#[derive(Deserialize)]
-struct CategoriesFile {
-    categories: Vec<CategoryEntry>,
-}
-
-#[derive(Deserialize)]
-struct CategoryEntry {
-    id: String,
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default)]
-    items: Vec<String>,
-}
-
 #[derive(Serialize, Clone)]
 struct MediansResponse {
     categories: BTreeMap<String, CategoryMedian>,
@@ -166,119 +128,6 @@ struct CategoryMedian {
     median_merges: u64,
     completed_players: usize,
     sample_size: usize,
-}
-
-/// Normalize item text the same way the client does: Unicode NFKC, trim,
-/// collapse runs of whitespace to one space, lowercase.
-fn normalize_word(text: &str) -> String {
-    let normalized: String = text.nfkc().collect();
-    let mut collapsed = String::with_capacity(normalized.len());
-    let mut pending_space = false;
-    for ch in normalized.trim().chars() {
-        if ch.is_whitespace() {
-            pending_space = true;
-        } else {
-            if pending_space && !collapsed.is_empty() {
-                collapsed.push(' ');
-            }
-            pending_space = false;
-            collapsed.push(ch);
-        }
-    }
-    collapsed.to_lowercase()
-}
-
-/// A config can only be fetched for a full 40-character lowercase hex commit.
-/// Local/dirty builds send `"unknown"` or `<hash>-dirty`; those are skipped.
-fn is_valid_commit(commit: &str) -> bool {
-    commit.len() == 40
-        && commit
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn build_config(file: CategoriesFile) -> CategoryConfig {
-    let mut categories = Vec::new();
-    let mut word_to_category = HashMap::new();
-    for entry in file.categories {
-        if !entry.enabled {
-            continue;
-        }
-        let items: HashSet<String> = entry
-            .items
-            .iter()
-            .map(|item| normalize_word(item))
-            .filter(|item| !item.is_empty())
-            .collect();
-        if items.is_empty() {
-            continue;
-        }
-        let index = categories.len();
-        for item in &items {
-            word_to_category.insert(item.clone(), index);
-        }
-        categories.push(CategoryDef {
-            id: entry.id,
-            items,
-        });
-    }
-    CategoryConfig {
-        categories,
-        word_to_category,
-    }
-}
-
-async fn get_config(
-    cache: &mut MediansCache,
-    client: &reqwest::Client,
-    commit: &str,
-) -> Option<Arc<CategoryConfig>> {
-    if let Some(config) = cache.configs.get(commit) {
-        return Some(config.clone());
-    }
-    if !is_valid_commit(commit) {
-        return None;
-    }
-    if let Some(failed_at) = cache.failed_configs.get(commit)
-        && failed_at.elapsed() < NEGATIVE_CACHE_TTL
-    {
-        return None;
-    }
-
-    let url = format!(
-        "https://raw.githubusercontent.com/{}/{}/{}",
-        CONFIG_REPO, commit, CONFIG_PATH
-    );
-    let fetched = match client.get(&url).timeout(CONFIG_TIMEOUT).send().await {
-        Ok(response) if response.status().is_success() => match response.bytes().await {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                serde_yaml::from_str::<CategoriesFile>(&text)
-                    .ok()
-                    .map(build_config)
-            }
-            Err(_) => None,
-        },
-        _ => None,
-    };
-
-    match fetched {
-        Some(config) => {
-            let config = Arc::new(config);
-            cache.configs.insert(commit.to_string(), config.clone());
-            cache.failed_configs.remove(commit);
-            for category in &config.categories {
-                cache.known_categories.insert(category.id.clone());
-            }
-            Some(config)
-        }
-        None => {
-            cache
-                .failed_configs
-                .insert(commit.to_string(), Instant::now());
-            None
-        }
-    }
 }
 
 /// Resolve the decompressed top-level groups of the ping that starts at byte
@@ -511,13 +360,7 @@ fn apply_ping(
     }
 }
 
-async fn process_line(
-    cache: &mut MediansCache,
-    client: &reqwest::Client,
-    path: &str,
-    line_start: u64,
-    value: &Value,
-) {
+async fn process_line(cache: &mut MediansCache, path: &str, line_start: u64, value: &Value) {
     let merges = match value.get("merges").and_then(Value::as_array) {
         Some(merges) => merges,
         None => return,
@@ -549,7 +392,7 @@ async fn process_line(
         Some(commit) => commit,
         None => return,
     };
-    let config = match get_config(cache, client, commit).await {
+    let config = match cache.configs.get(commit).await {
         Some(config) => config,
         None => return,
     };
@@ -585,11 +428,7 @@ async fn process_line(
     );
 }
 
-async fn update_cache(
-    cache: &mut MediansCache,
-    client: &reqwest::Client,
-    path: &str,
-) -> Result<(), String> {
+async fn update_cache(cache: &mut MediansCache, path: &str) -> Result<(), String> {
     let file_len = match std::fs::metadata(path) {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
@@ -632,7 +471,7 @@ async fn update_cache(
         if !trimmed.is_empty()
             && let Ok(value) = serde_json::from_str::<Value>(trimmed)
         {
-            process_line(cache, client, path, line_start, &value).await;
+            process_line(cache, path, line_start, &value).await;
         }
 
         cache.processed_offset = offset;
@@ -684,7 +523,7 @@ fn compute_response(cache: &MediansCache) -> MediansResponse {
 pub(crate) async fn category_medians(state: web::Data<MediansState>) -> impl Responder {
     let mut cache = state.cache.lock().await;
 
-    if let Err(error) = update_cache(&mut cache, &state.client, &state.file).await {
+    if let Err(error) = update_cache(&mut cache, &state.file).await {
         return HttpResponse::InternalServerError().body(format!("Failed to read: {}", error));
     }
 
@@ -711,6 +550,7 @@ pub(crate) async fn category_medians(state: web::Data<MediansState>) -> impl Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::category_config::{CategoryDef, is_valid_commit, normalize_word};
     use crate::test_support::{body_json, temp_path};
     use actix_web::App;
     use serde_json::json;
@@ -752,9 +592,7 @@ mod tests {
         let state = MediansState::new(path.to_string());
         {
             let mut cache = state.cache.lock().await;
-            cache
-                .configs
-                .insert(COMMIT.to_string(), Arc::new(test_config()));
+            cache.configs.insert(COMMIT, test_config());
         }
         web::Data::new(state)
     }
@@ -1211,61 +1049,6 @@ mod tests {
             decompress_groups(&[json!([0, 1])], &base).unwrap(),
             vec![json!(["Alpha", "Beta"])]
         );
-    }
-
-    #[test]
-    fn parses_only_enabled_categories() {
-        let yaml = r#"
-categories:
-  - id: travel
-    name: "Travel"
-    enabled: true
-    items:
-      - "Permit"
-      - "Visa"
-  - id: disabled
-    name: "Disabled"
-    enabled: false
-    items:
-      - "Nope"
-"#;
-        let file: CategoriesFile = serde_yaml::from_str(yaml).unwrap();
-        let config = build_config(file);
-        assert_eq!(config.categories.len(), 1);
-        assert_eq!(config.categories[0].id, "travel");
-        assert!(config.categories[0].items.contains("permit"));
-        assert!(config.categories[0].items.contains("visa"));
-        assert_eq!(config.word_to_category.get("permit"), Some(&0));
-        assert_eq!(config.word_to_category.get("visa"), Some(&0));
-    }
-
-    #[test]
-    fn parses_realistic_category_ids_and_items() {
-        let yaml = r#"
-categories:
-  - id: TF2 Weapons
-    name: TF2 Weapons
-    enabled: true
-    items:
-      - "FTL: Faster than Light"
-      - Gary, the Cryptofacist
-      - 3-headed expert
-"#;
-        let file: CategoriesFile = serde_yaml::from_str(yaml).unwrap();
-        let config = build_config(file);
-        assert_eq!(config.categories.len(), 1);
-        assert_eq!(config.categories[0].id, "TF2 Weapons");
-        assert!(
-            config.categories[0]
-                .items
-                .contains("ftl: faster than light")
-        );
-        assert!(
-            config.categories[0]
-                .items
-                .contains("gary, the cryptofacist")
-        );
-        assert!(config.categories[0].items.contains("3-headed expert"));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::category_config::ConfigCache;
 use crate::common::{append_json_line, validate_origin, validate_token};
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use chrono::Local;
@@ -5,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 pub(crate) const DEFAULT_STATS_FILE: &str = "20x20-stats.jsonl";
 
@@ -33,6 +36,10 @@ const MAX_MERGE_BASE_CURSOR_BYTES: usize = 32;
 pub(crate) struct State {
     pub(crate) file: String,
     pub(crate) token: String,
+    /// Category configs, keyed by git commit, used to validate the category ids
+    /// in `recentMistakes`. Shared across workers so each commit is fetched at
+    /// most once.
+    pub(crate) configs: Arc<Mutex<ConfigCache>>,
 }
 
 /// A single anonymous gameplay ping from the `20 by 20` browser game.
@@ -317,6 +324,41 @@ fn load_merge_base(path: &str, cursor: &str) -> Result<Vec<Value>, String> {
     Ok(merges.clone())
 }
 
+/// Verify that every `recentMistakes` category is a valid category id in the
+/// config the ping's `gitCommit` names.
+///
+/// The config is fetched (and cached) from the client repository. When it cannot
+/// be fetched — an invalid/dirty commit or a failed request — the ids cannot be
+/// checked, so the ping is accepted rather than rejected.
+async fn validate_mistake_categories(
+    stats: &TwentyByTwentyStats,
+    configs: &Mutex<ConfigCache>,
+) -> Result<(), String> {
+    if stats.recent_mistakes.is_empty() {
+        return Ok(());
+    }
+
+    let config = {
+        let mut cache = configs.lock().await;
+        cache.get(&stats.git_commit).await
+    };
+    let Some(config) = config else {
+        return Ok(());
+    };
+
+    for mistake in &stats.recent_mistakes {
+        for category in [&mistake.dragged_category, &mistake.target_category] {
+            if !config.has_category(category) {
+                return Err(format!(
+                    "recentMistakes category {:?} is not a valid category id",
+                    category
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Store a new anonymous gameplay ping.
 pub(crate) async fn submit_stats(
     req: HttpRequest,
@@ -328,6 +370,10 @@ pub(crate) async fn submit_stats(
     }
 
     if let Err(message) = validate_stats(&stats, &state.file) {
+        return HttpResponse::BadRequest().body(message);
+    }
+
+    if let Err(message) = validate_mistake_categories(&stats, &state.configs).await {
         return HttpResponse::BadRequest().body(message);
     }
 
@@ -437,14 +483,42 @@ pub(crate) async fn list_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::category_config::{CategoryConfig, CategoryDef};
     use crate::test_support::{body_json, temp_path};
     use actix_web::http::StatusCode;
     use actix_web::{App, test};
+    use std::collections::HashMap;
+
+    const TEST_COMMIT: &str = "9edc2cbc94f5c3ff10f0cc8c8c1b6fd8197b33dd";
+
+    /// A minimal config whose category ids match `sample_ping`'s mistakes.
+    fn test_config() -> CategoryConfig {
+        let categories = vec![
+            CategoryDef {
+                id: "animals".to_string(),
+                items: ["cat", "dog"].into_iter().map(str::to_string).collect(),
+            },
+            CategoryDef {
+                id: "food".to_string(),
+                items: ["apple"].into_iter().map(str::to_string).collect(),
+            },
+        ];
+        let mut word_to_category = HashMap::new();
+        for (index, category) in categories.iter().enumerate() {
+            for item in &category.items {
+                word_to_category.insert(item.clone(), index);
+            }
+        }
+        CategoryConfig {
+            categories,
+            word_to_category,
+        }
+    }
 
     fn sample_ping() -> Value {
         serde_json::json!({
             "playerId": "9f2c1a7b4d8e0f3a6b9c2d5e8f1a4b7c",
-            "gitCommit": "9edc2cbc94f5c3ff10f0cc8c8c1b6fd8197b33dd",
+            "gitCommit": TEST_COMMIT,
             "mistakes": 3,
             "dragsWithoutMerge": 12,
             "searches": 5,
@@ -459,8 +533,8 @@ mod tests {
             "recentSearches": ["savant", "permit", "visa"],
             "recentMistakes": [
                 {
-                    "draggedCategory": "Animals",
-                    "targetCategory": "Food",
+                    "draggedCategory": "animals",
+                    "targetCategory": "food",
                     "draggedWords": ["Cat", "Dog"],
                     "targetWords": ["Apple"]
                 }
@@ -473,12 +547,15 @@ mod tests {
     }
 
     macro_rules! test_app {
-        ($path:expr, $token:expr) => {
+        ($path:expr, $token:expr) => {{
+            let mut configs = ConfigCache::new();
+            configs.insert(TEST_COMMIT, test_config());
             test::init_service(
                 App::new()
                     .app_data(web::Data::new(State {
                         file: $path.to_string(),
                         token: $token.to_string(),
+                        configs: Arc::new(Mutex::new(configs)),
                     }))
                     .service(
                         web::resource("/20x20-stats")
@@ -487,7 +564,7 @@ mod tests {
                     ),
             )
             .await
-        };
+        }};
     }
 
     fn post_ping(origin: Option<&str>, ping: &Value) -> actix_http::Request {
@@ -1040,6 +1117,38 @@ mod tests {
             test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn rejects_unknown_mistake_category_id() {
+        let path = temp_path("20x20-unknown-mistake-category");
+        let app = test_app!(&path, "secret");
+
+        // The display name is not a valid id; only the id is accepted.
+        let mut ping = sample_ping();
+        ping["recentMistakes"][0]["draggedCategory"] = Value::String("Animals".to_string());
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[actix_web::test]
+    async fn accepts_mistakes_when_commit_is_not_a_hash() {
+        let path = temp_path("20x20-dirty-commit-mistakes");
+        let app = test_app!(&path, "secret");
+
+        // A dirty/unknown commit has no fetchable config, so the ids cannot be
+        // checked and the ping is accepted.
+        let mut ping = sample_ping();
+        ping["gitCommit"] = Value::String("unknown".to_string());
+
+        let response =
+            test::call_service(&app, post_ping(Some("http://localhost:5173"), &ping)).await;
+        assert!(response.status().is_success());
+
+        std::fs::remove_file(&path).ok();
     }
 
     #[actix_web::test]

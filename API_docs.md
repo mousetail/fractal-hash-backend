@@ -164,10 +164,17 @@ at 10. Each entry:
 
 | field | type | required | notes |
 |---|---|---|---|
-| `draggedCategory` | string | yes | category name of the dragged bubble; ≤ 200 bytes |
-| `targetCategory` | string | yes | category name of the target bubble; ≤ 200 bytes |
+| `draggedCategory` | string | yes | category **id** of the dragged bubble; ≤ 200 bytes |
+| `targetCategory` | string | yes | category **id** of the target bubble; ≤ 200 bytes |
 | `draggedWords` | string[] | yes | words in the dragged bubble, in merge order; ≤ 400 entries, each ≤ 200 bytes |
 | `targetWords` | string[] | yes | words in the target bubble, in merge order; ≤ 400 entries, each ≤ 200 bytes |
+
+`draggedCategory` and `targetCategory` must be the stable `id` of an enabled
+category in the `categories.yaml` at the ping's `gitCommit` (not the display
+`name`, which can change). The backend fetches that config and rejects the ping
+with a `400` if either id is unknown. When the config cannot be fetched — an
+invalid/dirty commit or a failed request — the ids cannot be checked and the
+ping is accepted.
 
 **`merges`** — each element is a group of 2+ words. A string is a word; an array
 is a subgroup; a **number is a reference** to a top-level group of the base ping
@@ -192,8 +199,8 @@ is a subgroup; a **number is a reference** to a top-level group of the base ping
   "recentSearches": ["savant", "permit", "visa"],
   "recentMistakes": [
     {
-      "draggedCategory": "Animals",
-      "targetCategory": "Food",
+      "draggedCategory": "animals",
+      "targetCategory": "food",
       "draggedWords": ["Cat", "Dog"],
       "targetWords": ["Apple"]
     }
@@ -228,8 +235,8 @@ ping.
   "recentSearches": ["savant", "permit", "visa"],
   "recentMistakes": [
     {
-      "draggedCategory": "Animals",
-      "targetCategory": "Food",
+      "draggedCategory": "animals",
+      "targetCategory": "food",
       "draggedWords": ["Cat", "Dog"],
       "targetWords": ["Apple"]
     }
