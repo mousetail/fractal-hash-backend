@@ -9,6 +9,10 @@
 //!
 //! The analysis is incremental: a cache remembers the byte offset of the last
 //! complete line it processed, so a request only reads newly appended pings.
+//!
+//! The reported median is selection-bias compensated: a player who completed
+//! some category but not the one being measured counts as half a sample, and
+//! only when they actually tried it (merged at least two of its words).
 
 use actix_web::{HttpResponse, Responder, web};
 use serde::{Deserialize, Serialize};
@@ -74,6 +78,10 @@ struct MediansCache {
     latest: HashMap<String, HashMap<String, u64>>,
     /// Players with at least one completion event (`E`).
     eligible: HashSet<String>,
+    /// Per category: players who merged at least two of its words (any game).
+    /// A non-completer only counts toward a category's sample when it appears
+    /// here, so players who never saw a category are not counted against it.
+    engaged: HashMap<String, HashSet<String>>,
     /// Bounded cursor → decompressed top-level groups cache.
     decompressed: HashMap<u64, Vec<Value>>,
     decompressed_order: VecDeque<u64>,
@@ -93,6 +101,7 @@ impl MediansCache {
         self.players.clear();
         self.latest.clear();
         self.eligible.clear();
+        self.engaged.clear();
         self.decompressed.clear();
         self.decompressed_order.clear();
         self.cached_response = None;
@@ -380,8 +389,16 @@ fn collect_leaves(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn completed_categories(config: &CategoryConfig, groups: &[HashSet<String>]) -> HashSet<String> {
+/// Classify each top-level group against the category config. Returns the
+/// categories that are complete (one group holds every item) and the
+/// categories the player has engaged with (one group holds at least two of
+/// their items, i.e. the player actually tried the category).
+fn categorize(
+    config: &CategoryConfig,
+    groups: &[HashSet<String>],
+) -> (HashSet<String>, HashSet<String>) {
     let mut completed = HashSet::new();
+    let mut engaged = HashSet::new();
     for group in groups {
         let mut counts = vec![0usize; config.categories.len()];
         for word in group {
@@ -393,9 +410,12 @@ fn completed_categories(config: &CategoryConfig, groups: &[HashSet<String>]) -> 
             if counts[index] == category.items.len() {
                 completed.insert(category.id.clone());
             }
+            if counts[index] >= 2 {
+                engaged.insert(category.id.clone());
+            }
         }
     }
-    completed
+    (completed, engaged)
 }
 
 fn extract_counters(value: &Value) -> [Option<u64>; 10] {
@@ -439,6 +459,7 @@ fn apply_ping(
     player_id: &str,
     groups: Vec<HashSet<String>>,
     completed: HashSet<String>,
+    engaged: HashSet<String>,
     counters: [Option<u64>; 10],
     total_merges: u64,
 ) {
@@ -463,6 +484,19 @@ fn apply_ping(
                 .insert(player_id.to_string(), total_merges);
             cache.eligible.insert(player_id.to_string());
             completed_set.insert(category.clone());
+            changed = true;
+        }
+    }
+
+    // Engagement is cumulative across games: once a player has tried a
+    // category they keep counting toward its sample.
+    for category in &engaged {
+        if cache
+            .engaged
+            .entry(category.clone())
+            .or_default()
+            .insert(player_id.to_string())
+        {
             changed = true;
         }
     }
@@ -539,8 +573,16 @@ async fn process_line(
     }
 
     let total_merges = successful_merges.saturating_add(mistakes);
-    let completed = completed_categories(&config, &groups);
-    apply_ping(cache, player_id, groups, completed, counters, total_merges);
+    let (completed, engaged) = categorize(&config, &groups);
+    apply_ping(
+        cache,
+        player_id,
+        groups,
+        completed,
+        engaged,
+        counters,
+        total_merges,
+    );
 }
 
 async fn update_cache(
@@ -599,34 +641,40 @@ async fn update_cache(
     Ok(())
 }
 
-// Ficticious players who have not completed the category count 1/2 for sample size
+// Non-completers count 1/2 for the purposes of the median calculation, but only
+// when they are eligible (completed some category) and actually tried the
+// category (merged at least two of its words).
 fn compute_response(cache: &MediansCache) -> MediansResponse {
-    let sample_size = cache.eligible.len();
     let mut categories = BTreeMap::new();
 
-    if sample_size > 0 {
-        for (category, completions) in &cache.latest {
-            let completed_players = completions.len();
-            if completed_players == 0 {
-                continue;
-            }
-
-            let effective_sample_size =
-                completed_players + (sample_size - completed_players + 1) / 2;
-            let mut values: Vec<u64> = completions.values().copied().collect();
-            values.sort_unstable();
-            // Selection-bias compensation: half of non-completers rank above every
-            // completer, but the median is always an actual completer's value.
-            let index = std::cmp::min(effective_sample_size / 2, completed_players - 1);
-            categories.insert(
-                category.clone(),
-                CategoryMedian {
-                    median_merges: values[index],
-                    completed_players,
-                    sample_size: effective_sample_size,
-                },
-            );
+    for (category, completions) in &cache.latest {
+        let completed_players = completions.len();
+        if completed_players == 0 {
+            continue;
         }
+
+        let engaged_eligible = cache.engaged.get(category).map_or(0, |players| {
+            players
+                .iter()
+                .filter(|player| cache.eligible.contains(*player))
+                .count()
+        });
+        let non_completers = engaged_eligible.saturating_sub(completed_players);
+        let effective_sample_size = completed_players + non_completers.div_ceil(2);
+
+        let mut values: Vec<u64> = completions.values().copied().collect();
+        values.sort_unstable();
+        // Selection-bias compensation: half of non-completers rank above every
+        // completer, but the median is always an actual completer's value.
+        let index = std::cmp::min(effective_sample_size / 2, completed_players - 1);
+        categories.insert(
+            category.clone(),
+            CategoryMedian {
+                median_merges: values[index],
+                completed_players,
+                sample_size: effective_sample_size,
+            },
+        );
     }
 
     MediansResponse { categories }
@@ -984,20 +1032,53 @@ mod tests {
         let mut writer = Writer::new(&path);
         // p1 completes travel at 50.
         writer.write(&ping("p1", 48, json!([["Permit", "Visa", "Passport"]])));
-        // p2..p4 complete food only, so they are eligible but did not complete
-        // travel. N = 4, k_travel = 1, so the clamped index picks the only
-        // actual completer instead of a fictitious imputed player.
+        // p2..p4 merge two travel words (so they count toward travel's sample)
+        // but complete food only. k_travel = 1, so the clamped index picks the
+        // only actual completer instead of a fictitious imputed player.
         for player in ["p2", "p3", "p4"] {
-            writer.write(&ping(player, 0, json!([["Apple", "Banana", "Cherry"]])));
+            writer.write(&ping(
+                player,
+                0,
+                json!([["Permit", "Visa"], ["Apple", "Banana", "Cherry"]]),
+            ));
         }
 
         let body = body_json(actix_web::test::call_service(&app, get_request()).await).await;
         assert_eq!(body["categories"]["travel"]["medianMerges"], 50);
         assert_eq!(body["categories"]["travel"]["completedPlayers"], 1);
-        assert_eq!(body["categories"]["travel"]["sampleSize"], 4);
-        assert_eq!(body["categories"]["food"]["medianMerges"], 2);
+        assert_eq!(body["categories"]["travel"]["sampleSize"], 3);
+        assert_eq!(body["categories"]["food"]["medianMerges"], 3);
         assert_eq!(body["categories"]["food"]["completedPlayers"], 3);
-        assert_eq!(body["categories"]["food"]["sampleSize"], 4);
+        assert_eq!(body["categories"]["food"]["sampleSize"], 3);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[actix_web::test]
+    async fn non_completers_must_try_the_category() {
+        let path = temp_path("medians-try");
+        let data = state_with_config(&path).await;
+        let app = test_app!(data);
+
+        let mut writer = Writer::new(&path);
+        // p1 completes travel at 50.
+        writer.write(&ping("p1", 48, json!([["Permit", "Visa", "Passport"]])));
+        // p2 completes food but never merges a travel word, so it does not
+        // count toward travel's sample.
+        writer.write(&ping("p2", 0, json!([["Apple", "Banana", "Cherry"]])));
+        // p3 merges a single travel word with an unrelated word, so it also
+        // does not count toward travel's sample.
+        writer.write(&ping(
+            "p3",
+            0,
+            json!([["Permit", "Zebra"], ["Apple", "Banana", "Cherry"]]),
+        ));
+
+        let body = body_json(actix_web::test::call_service(&app, get_request()).await).await;
+        assert_eq!(body["categories"]["travel"]["completedPlayers"], 1);
+        assert_eq!(body["categories"]["travel"]["sampleSize"], 1);
+        assert_eq!(body["categories"]["food"]["completedPlayers"], 2);
+        assert_eq!(body["categories"]["food"]["sampleSize"], 2);
 
         std::fs::remove_file(&path).ok();
     }

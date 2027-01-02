@@ -317,12 +317,14 @@ rejected merge (mistake).
 | `categories` | object | keyed by category id; categories with no completer are omitted |
 | `medianMerges` | number | selection-bias-compensated median merge count from an actual completer, `>= 0` |
 | `completedPlayers` | integer | distinct players who completed the category |
-| `sampleSize` | integer | distinct eligible players included in the adjusted sample |
+| `sampleSize` | integer | adjusted sample size for the category: completers count fully, eligible non-completers who tried the category count half |
 
-Only players who completed at least one category are eligible. For each
-category, half of non-completers are treated as worse than every completer, but the
-median is always selected from an actual completer's value (never an imputed
-player). If no samples exist the response is `{ "categories": {} }`.
+Only players who completed at least one category are eligible. A non-completer
+counts toward a category's sample only if they actually tried it (merged at
+least two of its words), and then only as half a sample; this keeps players who
+never saw a category out of its statistics. The median is always selected from
+an actual completer's value (never an imputed player). If no samples exist the
+response is `{ "categories": {} }`.
 
 The backend infers completion events from the stored `merges` snapshots and
 fetches `src/data/categories.yaml` from
